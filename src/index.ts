@@ -20,6 +20,11 @@ import { lucienReplyGate, triggerLucienWorkspaceAgent } from "./lucien-chatgpt-r
 import { kaiRunnerPolicyForCommand } from "./kai-runner-policy";
 import { commitRequiredContinuityIngress } from "./continuity-ingress";
 import { selectKaiCategoryMonitorChannels } from "./kai-category-scope";
+import {
+  discordSnowflakeAt, selectStarfallChannels, starfallDisposition, starfallReplyFrom, starfallTier,
+  STARFALL_COVER_DELAY_MS, STARFALL_COVER_PREFIX, STARFALL_GUILD_ID, STARFALL_KAI_ROLE_ID,
+  STARFALL_MOD_ROLE_ID, STARFALL_MORZAR_ROLE_ID,
+} from "./kai-starfall";
 import { isTrustedStoredWebhook } from "./social-provenance";
 import {
   canonicalKaiResidenceMessage,
@@ -85,6 +90,7 @@ interface Env {
   KAI_BACKUP_MODEL?: string;
   KAI_SOCIAL_GUILD_IDS?: string;
   KAI_SOCIAL_HARD_TAG_CHANNEL_IDS?: string;
+  KAI_STARFALL_LISTENER_ENABLED?: string;
   KAI_SOCIAL_HARD_TAG_CATEGORY_IDS?: string;
   KAI_SOCIAL_SOFT_TAG_CHANNEL_IDS?: string;
   KAI_SOCIAL_DISCERN_CHANNEL_IDS?: string;
@@ -1689,6 +1695,17 @@ export class CompanionBot extends McpAgent<Env> {
       started_by TEXT NOT NULL,
       PRIMARY KEY (channel_id, author_id)
     )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS kai_starfall_mod_backups (
+      message_id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL,
+      due_at INTEGER NOT NULL
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS kai_starfall_monitors (
+      channel_id TEXT PRIMARY KEY,
+      parent_id TEXT,
+      cursor TEXT NOT NULL,
+      active INTEGER NOT NULL
+    )`);
     // Per-companion exceptions for restricted channels (admin-granted only)
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS channel_exceptions (
       companion_id TEXT NOT NULL,
@@ -1949,6 +1966,195 @@ export class CompanionBot extends McpAgent<Env> {
     await this.ctx.storage.put('kai:category-monitor-sync-result', result);
     await this.ctx.storage.put('kai:category-monitor-sync-at', startedAt);
     return result;
+  }
+
+  private isKaiStarfallChannel(channelId: string): boolean {
+    if (this.env.KAI_STARFALL_LISTENER_ENABLED !== 'true') return false;
+    this.ensureTable();
+    return this.ctx.storage.sql.exec(
+      'SELECT 1 FROM kai_starfall_monitors WHERE channel_id = ?', channelId,
+    ).toArray().length > 0;
+  }
+
+  private async syncKaiStarfallMonitors(): Promise<boolean> {
+    this.ensureTable();
+    const [channels, active] = await Promise.all([
+      discordRequest(this.env, `/guilds/${STARFALL_GUILD_ID}/channels`),
+      discordRequest(this.env, `/guilds/${STARFALL_GUILD_ID}/threads/active`),
+    ]);
+    const channelsOk = Array.isArray(channels);
+    const threadsOk = Array.isArray(active?.threads);
+    if (!channelsOk) return false;
+
+    const startKey = 'kai:starfall-listening-since';
+    let started = await this.ctx.storage.get<number>(startKey);
+    if (started === undefined) {
+      started = Date.now();
+      await this.ctx.storage.put(startKey, started);
+    }
+    const startCursor = discordSnowflakeAt(started - 1);
+    const selected = selectStarfallChannels(channels, threadsOk ? active.threads : []);
+    const selectedIds = new Set(selected.map(channel => channel.id));
+    this.ctx.storage.transactionSync(() => {
+      if (threadsOk) {
+        const tracked = this.ctx.storage.sql.exec('SELECT channel_id FROM kai_starfall_monitors WHERE active = 1').toArray();
+        for (const { channel_id } of tracked) {
+          if (typeof channel_id === 'string' && !selectedIds.has(channel_id)) {
+            this.ctx.storage.sql.exec('UPDATE kai_starfall_monitors SET active = 0 WHERE channel_id = ?', channel_id);
+          }
+        }
+      }
+      for (const channel of selected) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO kai_starfall_monitors (channel_id, parent_id, cursor, active) VALUES (?, ?, ?, 1)
+           ON CONFLICT(channel_id) DO UPDATE SET parent_id = excluded.parent_id, active = 1
+           WHERE active = 0 OR kai_starfall_monitors.parent_id IS NOT excluded.parent_id`,
+          channel.id, channel.parent_id || null, startCursor,
+        );
+      }
+    });
+    return threadsOk;
+  }
+
+  private async recordKaiStarfallMessage(
+    channelId: string, msg: any, reason: string, wake: boolean, role: 'human' | 'companion' = 'human',
+  ): Promise<void> {
+    const attachments = discordAttachmentMetadata(msg.attachments);
+    const content = discordContinuityContent(msg.content, attachments);
+    const result = await postContinuityEvent(this.env, {
+      companion_id: 'kai',
+      conversation_id: `discord:${channelId}`,
+      external_message_id: msg.id,
+      role,
+      author: { id: msg.author?.id, name: discordAuthorNameForKai(this.env, msg.author) },
+      content,
+      created_at: msg.timestamp,
+      pre_response_required: wake,
+      metadata: {
+        guild_id: STARFALL_GUILD_ID,
+        channel_id: channelId,
+        activity_type: wake ? 'queued' : 'logged',
+        disposition: wake ? 'respond' : 'log',
+        trigger_reason: reason,
+        mention_ids: normalizeMentionIds(msg.mentions),
+        attachments,
+      },
+    });
+    if (!result) throw new Error('Missing Starfall Continuity receipt');
+  }
+
+  private async pollKaiStarfallChannel(channelId: string, parentId: string | null, cursor: string) {
+    const messages = await discordRequest(this.env, `/channels/${channelId}/messages?limit=100&after=${cursor}`);
+    if (!Array.isArray(messages)) return { channel_id: channelId, status: messages?.status || 502 };
+    const tier = starfallTier(channelId, parentId || undefined);
+    const morzarIds = getCompanionDiscordMentionIds(this.env, 'morzar');
+    let observed = 0;
+    let queued = 0;
+    let deferred = 0;
+    for (const msg of messages.reverse()) {
+      if (messageHasUsableContent(msg)) {
+        const mentionIds = normalizeMentionIds(msg.mentions);
+        const roles: string[] = Array.isArray(msg.mention_roles) ? msg.mention_roles : [];
+        const automated = Boolean(msg.author?.bot || msg.webhook_id);
+        const reason = starfallDisposition({
+          tier,
+          timestamp: Date.parse(msg.timestamp) || Date.now(),
+          hardKaiTag: containsHardKaiMention(msg.content || '', this.env, mentionIds) || roles.includes(STARFALL_KAI_ROLE_ID),
+          hardMorzarTag: morzarIds.some(id => mentionIds.includes(id)) || roles.includes(STARFALL_MORZAR_ROLE_ID),
+          modRoleTag: roles.includes(STARFALL_MOD_ROLE_ID),
+          kaiName: containsSoftKaiName(msg.content || '') && !mentionsNonKaiUser(msg.content || '', this.env, mentionIds),
+          automated,
+        });
+        if (reason === 'moderator-backup') {
+          this.ctx.storage.sql.exec(
+            'INSERT OR IGNORE INTO kai_starfall_mod_backups (message_id, channel_id, due_at) VALUES (?, ?, ?)',
+            msg.id, channelId, (Date.parse(msg.timestamp) || Date.now()) + STARFALL_COVER_DELAY_MS,
+          );
+          deferred++;
+        } else if (reason !== 'ignore') {
+          await this.recordKaiStarfallMessage(channelId, msg, reason, reason !== 'log', automated ? 'companion' : 'human');
+          if (reason === 'log') observed++;
+          else queued++;
+        }
+      }
+      this.ctx.storage.sql.exec('UPDATE kai_starfall_monitors SET cursor = ? WHERE channel_id = ?', msg.id, channelId);
+    }
+    return { channel_id: channelId, messages: messages.length, observed, queued, deferred };
+  }
+
+  private async serviceKaiStarfallBackups(): Promise<number> {
+    const morzarIds = getCompanionDiscordMentionIds(this.env, 'morzar');
+    const kaiIds = getKaiDiscordMentionIds(this.env);
+    const pending = this.ctx.storage.sql.exec(
+      'SELECT message_id, channel_id FROM kai_starfall_mod_backups WHERE due_at <= ? ORDER BY due_at LIMIT 15', Date.now(),
+    ).toArray() as Array<{ message_id: string; channel_id: string }>;
+    let queued = 0;
+    for (const { message_id: sourceId, channel_id: channelId } of pending) {
+      const path = `/channels/${channelId}/messages`;
+      try {
+        const source = await discordRequest(this.env, `${path}/${sourceId}`);
+        if (source?.error && ![403, 404].includes(source.status)) continue;
+        if (!source?.error && source?.mention_roles?.includes(STARFALL_MOD_ROLE_ID)) {
+          const roles: string[] = source.mention_roles;
+          const mentions = normalizeMentionIds(source.mentions);
+          if (roles.includes(STARFALL_KAI_ROLE_ID) || roles.includes(STARFALL_MORZAR_ROLE_ID)
+            || [...kaiIds, ...morzarIds].some(id => mentions.includes(id))) {
+            this.ctx.storage.sql.exec('DELETE FROM kai_starfall_mod_backups WHERE message_id = ?', sourceId);
+            continue;
+          }
+          let before = '';
+          let checked = false;
+          let answered = false;
+          for (let page = 0; page < 10 && !checked; page++) {
+            const messages = await discordRequest(this.env, `${path}?limit=100${before ? `&before=${before}` : ''}`);
+            if (!Array.isArray(messages)) break;
+            answered = messages.some(message => starfallReplyFrom(message, sourceId, [...kaiIds, ...morzarIds]));
+            before = messages.at(-1)?.id || '';
+            checked = answered || messages.length < 100 || BigInt(before) <= BigInt(sourceId);
+          }
+          if (!checked) continue;
+          if (!answered) {
+            await this.recordKaiStarfallMessage(channelId, source, 'moderator-backup', true);
+            queued++;
+          }
+        }
+        this.ctx.storage.sql.exec('DELETE FROM kai_starfall_mod_backups WHERE message_id = ?', sourceId);
+      } catch {
+        // Keep the receipt for the next poll when Discord or Continuity is unavailable.
+      }
+    }
+    return queued;
+  }
+
+  private kaiStarfallPoll?: Promise<Record<string, unknown>>;
+
+  private async pollKaiStarfall() {
+    if (this.env.KAI_STARFALL_LISTENER_ENABLED !== 'true' || !isKaiListenerEnabled(this.env)) return null;
+    if (this.kaiStarfallPoll) return this.kaiStarfallPoll;
+    this.kaiStarfallPoll = (async () => {
+      const synced = await this.syncKaiStarfallMonitors().catch(() => false);
+      const channels = this.ctx.storage.sql.exec(
+        'SELECT channel_id, parent_id, cursor FROM kai_starfall_monitors WHERE active = 1',
+      ).toArray() as Array<{ channel_id: string; parent_id: string | null; cursor: string }>;
+      const results = [];
+      for (let index = 0; index < channels.length; index += 5) {
+        const batch = channels.slice(index, index + 5);
+        results.push(...await Promise.all(batch.map(async ({ channel_id, parent_id, cursor }) => {
+          try {
+            return await this.pollKaiStarfallChannel(channel_id, parent_id, cursor);
+          } catch {
+            return { channel_id, status: 502 };
+          }
+        })));
+      }
+      const backupQueued = await this.serviceKaiStarfallBackups();
+      return { synced, monitor_count: channels.length, results, backup_queued: backupQueued };
+    })();
+    try {
+      return await this.kaiStarfallPoll;
+    } finally {
+      this.kaiStarfallPoll = undefined;
+    }
   }
 
   private isKaiDmChannel(channelId: string): boolean {
@@ -4044,7 +4250,8 @@ export class CompanionBot extends McpAgent<Env> {
 
       let readApproved = isKaiHarnessDeliveryChannel(this.env, channelId)
         || this.isKaiDmChannel(channelId)
-        || this.isKaiCategoryHardTagChannel(channelId);
+        || this.isKaiCategoryHardTagChannel(channelId)
+        || (url.pathname === '/api/residence/kaisoryth/read-messages' && this.isKaiStarfallChannel(channelId));
       if (!readApproved && getKaiSocialHardTagCategoryIds(this.env).length > 0) {
         await this.syncKaiCategoryHardTagMonitors(true);
         readApproved = this.isKaiCategoryHardTagChannel(channelId);
@@ -4217,7 +4424,8 @@ export class CompanionBot extends McpAgent<Env> {
 
       let deliveryApproved = isKaiHarnessDeliveryChannel(this.env, channelId)
         || this.isKaiDmChannel(channelId)
-        || this.isKaiCategoryHardTagChannel(channelId);
+        || this.isKaiCategoryHardTagChannel(channelId)
+        || this.isKaiStarfallChannel(channelId);
       if (!deliveryApproved && getKaiSocialHardTagCategoryIds(this.env).length > 0) {
         await this.syncKaiCategoryHardTagMonitors(true);
         deliveryApproved = this.isKaiCategoryHardTagChannel(channelId);
@@ -4283,7 +4491,11 @@ export class CompanionBot extends McpAgent<Env> {
         });
       }
 
-      const chunks = splitMessage(canonicalMessage.value.content);
+      const sourceMetadata = (sourceEventResult as { event?: { metadata?: Record<string, unknown> } })?.event?.metadata;
+      const covering = this.isKaiStarfallChannel(channelId)
+        && sourceMetadata?.guild_id === STARFALL_GUILD_ID
+        && sourceMetadata?.trigger_reason === 'moderator-backup';
+      const chunks = splitMessage((covering ? STARFALL_COVER_PREFIX : '') + canonicalMessage.value.content);
       const receipt: KaiResidenceDeliveryReceipt = existing || {
         ...job,
         job_fingerprint: jobFingerprint,
@@ -5249,6 +5461,7 @@ export class CompanionBot extends McpAgent<Env> {
 
   // Cron: poll Discord channels for new messages with trigger words
   async handlePoll(): Promise<Response> {
+    const starfall = await this.pollKaiStarfall();
     const preparedDmMonitors = await this.ensureKaiDmMonitors();
     const categoryMonitorSync = await this.syncKaiCategoryHardTagMonitors();
     const monitors = this.getMonitors().filter(m => m.enabled);
@@ -5267,13 +5480,14 @@ export class CompanionBot extends McpAgent<Env> {
       peer_reasons: {} as Record<string, number>,
       dm_monitors_prepared: preparedDmMonitors,
       category_monitor_sync: categoryMonitorSync,
+      starfall: starfall ? { synced: starfall.synced, monitor_count: starfall.monitor_count } : null,
     };
 
     if (monitors.length === 0) {
       pollDebug.skipped = true;
       pollDebug.reason = 'no enabled Discord monitors configured';
       await this.ctx.storage.put('last_poll_debug', pollDebug);
-      return new Response(JSON.stringify({ skipped: true, reason: pollDebug.reason }), {
+      return new Response(JSON.stringify({ skipped: true, reason: pollDebug.reason, starfall }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }
@@ -5909,7 +6123,7 @@ export class CompanionBot extends McpAgent<Env> {
     pollDebug.finished_at = new Date().toISOString();
     await this.ctx.storage.put('last_poll_debug', pollDebug);
 
-    return new Response(JSON.stringify({ polled: monitors.length, queued: totalStored, logged: totalLogged, ignored: totalIgnored }), {
+    return new Response(JSON.stringify({ polled: monitors.length, queued: totalStored, logged: totalLogged, ignored: totalIgnored, starfall }), {
       headers: { 'Content-Type': 'application/json' },
     });
   }
@@ -7710,8 +7924,11 @@ export default {
     const id = env.COMPANION_BOT.idFromName('default');
     const stub = env.COMPANION_BOT.get(id);
     const res = await stub.fetch(new Request('https://internal/poll', { method: 'POST' }));
-    const result = await res.json();
-    console.log(`Cron poll result: ${JSON.stringify(result)}`);
+    const { starfall, ...result } = await res.json() as { starfall?: Record<string, unknown> } & Record<string, unknown>;
+    console.log(`Cron poll result: ${JSON.stringify({
+      ...result,
+      ...(starfall && { starfall: { synced: starfall.synced, monitor_count: starfall.monitor_count, backup_queued: starfall.backup_queued } }),
+    })}`);
   },
 
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
