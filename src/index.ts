@@ -2079,7 +2079,14 @@ export class CompanionBot extends McpAgent<Env> {
       }
       this.ctx.storage.sql.exec('UPDATE kai_starfall_monitors SET cursor = ? WHERE channel_id = ?', msg.id, channelId);
     }
-    return { channel_id: channelId, messages: messages.length, observed, queued, deferred };
+    return {
+      channel_id: channelId,
+      last_message_id: messages.at(-1)?.id || cursor,
+      messages: messages.length,
+      observed,
+      queued,
+      deferred,
+    };
   }
 
   private async serviceKaiStarfallBackups(): Promise<number> {
